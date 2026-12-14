@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>商家口吻｜家具笔记审核</title>
 <style>
 :root {
@@ -38,6 +38,8 @@ h1 { margin: 0; color: var(--text); font-size: clamp(1.85rem, 5.5vw, 3rem); line
 .export-message { margin: 0; color: var(--muted); font-size: .85rem; }
 .export-message:empty { display: none; }
 .export-message[data-error] { color: var(--red); }
+#reviewer-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 16px 10px; color: var(--muted); font-size: .9rem; }
+#reviewer-name { width: 11rem; padding: 4px 8px; min-height: 32px; border-radius: 7px; border: 1px solid var(--line); }
 .collection { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: 0 4px 20px #17282108; }
 .controls { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 18px; padding: 16px; }
 .status-filter, .query, .paging-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -138,6 +140,11 @@ tbody tr:nth-child(even) { background: #f9faf8; }
         <select id="category"><option value="">全部商品类目</option></select>
       </div>
     </div>
+    <div id="reviewer-settings" hidden>
+      <label for="reviewer-name">审核署名（可选）</label>
+      <input id="reviewer-name" maxlength="28" autocomplete="off">
+      <button id="sync-earlier" type="button" class="text-button" hidden>同步已有选择</button>
+    </div>
     <noscript><p class="empty">请启用 JavaScript 后查看笔记和勾选审核结果。</p></noscript>
     <div class="scroll">
       <table aria-label="商家口吻笔记">
@@ -232,6 +239,117 @@ https://github.com/nodeca/pako/blob/main/LICENSE
  */function i(e){return e>=65&&e<=90||95===e||e>=97&&e<=122||e>=192&&e<=214||e>=216&&e<=246||e>=248&&e<=767||e>=880&&e<=893||e>=895&&e<=8191||e>=8204&&e<=8205||e>=8304&&e<=8591||e>=11264&&e<=12271||e>=12289&&e<=55295||e>=63744&&e<=64975||e>=65008&&e<=65533||e>=65536&&e<=983039}Object.defineProperty(r,"__esModule",{value:!0}),r.NC_NAME_START_CHAR="A-Z_a-z\xc0-\xd6\xd8-\xf6\xf8-\u02ff\u0370-\u037d\u037f-\u1fff\u200c-\u200d\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\ud800\udc00-\udb7f\udfff",r.NC_NAME_CHAR="-"+r.NC_NAME_START_CHAR+".0-9\xb7\u0300-\u036f\u203f-\u2040",r.NC_NAME_START_CHAR_RE=new RegExp("^["+r.NC_NAME_START_CHAR+"]$","u"),r.NC_NAME_CHAR_RE=new RegExp("^["+r.NC_NAME_CHAR+"]$","u"),r.NC_NAME_RE=new RegExp("^["+r.NC_NAME_START_CHAR+"]["+r.NC_NAME_CHAR+"]*$","u"),r.isNCNameStartChar=i,r.isNCNameChar=function(e){return i(e)||45===e||46===e||e>=48&&e<=57||183===e||e>=768&&e<=879||e>=8255&&e<=8256}},{}]},{},[15])(15)}));
 </script>
 <script>
+function createReviewSync({endpoint, tone, storagePrefix, decisions, status, approvedOrigin}) {
+  const nameBox = document.getElementById("reviewer-name");
+  const legacyButton = document.getElementById("sync-earlier");
+  if (!endpoint || location.origin !== approvedOrigin) return { enabled:false };
+
+  const profileKey = "furniture-note-review-v1:reviewer";
+  const queueKey = storagePrefix + "unsent-votes";
+  const sentKey = storagePrefix + "server-saved";
+  const freshKey = () => [...crypto.getRandomValues(new Uint8Array(32))]
+    .map(byte=>byte.toString(16).padStart(2,"0")).join("");
+  function read(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+  }
+  function write(key,value) {
+    try { localStorage.setItem(key,JSON.stringify(value)); } catch {}
+  }
+  let lastTime = 0;
+  const revision = () => {
+    lastTime=Math.max(lastTime+1,Date.now());
+    return String(lastTime).padStart(13,"0")+":"+crypto.randomUUID().replaceAll("-","").slice(0,16);
+  };
+  const profile = read(profileKey,null) || {key:freshKey(),label:"",nameRevision:revision()};
+  write(profileKey,profile);
+  const queue = new Map(read(queueKey,[]));
+  const sent = new Set(read(sentKey,[]));
+  let running = false;
+  let retryDelay=1000;
+  let retryTimer;
+  let namePending = false;
+  document.getElementById("reviewer-settings").hidden = false;
+  nameBox.value = profile.label;
+
+  function message(text,error=false) {
+    status.textContent=text;
+    status.toggleAttribute("data-error",error);
+  }
+  function oldSelections() {
+    return [...decisions].filter(([id])=>!sent.has(id) && !queue.has(id));
+  }
+  function updateLegacyButton() {
+    const count=oldSelections().length;
+    legacyButton.hidden = !count;
+    legacyButton.textContent = "同步已有选择（"+count+"）";
+  }
+  function enqueue(id,decision) { queue.set(id,{id,decision:decision??null,revision:revision()}); }
+
+  async function flush() {
+    if (running || (!queue.size && !namePending)) return;
+    clearTimeout(retryTimer);
+    running = true;
+    message("正在同步审核选择…");
+    try {
+      while (queue.size || namePending) {
+        const votes=[...queue.values()].slice(0,50);
+        const nameRevision=profile.nameRevision;
+        const response = await fetch(endpoint+"/api/review",{
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({key:profile.key,label:profile.label,nameRevision,votes}),
+        });
+        if (!response.ok) throw new Error("暂时无法同步");
+        for (const vote of votes) {
+          sent.add(vote.id);
+          if (queue.get(vote.id)?.revision===vote.revision) queue.delete(vote.id);
+        }
+        write(queueKey,[...queue]);
+        write(sentKey,[...sent]);
+        if (profile.nameRevision===nameRevision) namePending=false;
+      }
+      retryDelay=1000;
+      message("审核选择已同步给汇总人");
+    } catch {
+      message("审核暂未同步。页面会在网络恢复后重试。",true);
+      retryTimer=setTimeout(flush,retryDelay);
+      retryDelay=Math.min(retryDelay*2,30000);
+    } finally {
+      running=false;
+      updateLegacyButton();
+    }
+  }
+
+  nameBox.addEventListener("change",()=>{
+    profile.label=Array.from(nameBox.value.trim().replace(/\s+/g," ")).slice(0,28).join("");
+    nameBox.value=profile.label;
+    profile.nameRevision=revision();
+    write(profileKey,profile);
+    namePending=true;
+    flush();
+  });
+  legacyButton.addEventListener("click",()=>{
+    for (const [id,decision] of oldSelections()) enqueue(id,decision);
+    write(queueKey,[...queue]);
+    updateLegacyButton();
+    flush();
+  });
+  window.addEventListener("online",flush);
+  message("勾选后会自动同步给汇总人");
+  updateLegacyButton();
+  flush();
+  return {
+    enabled:true,
+    save(id,decision) {
+      enqueue(id,decision);
+      write(queueKey,[...queue]);
+      updateLegacyButton();
+      flush();
+    },
+  };
+}
+
+</script>
+<script>
 "use strict";
 
 const notes = JSON.parse(document.getElementById("note-data").textContent);
@@ -253,6 +371,7 @@ let activeStatus = "all";
 let page = 0;
 let hasStorage = true;
 let exporting = false;
+let reviewSync;
 
 function setStorageMessage(mode) {
   const element = document.getElementById("save-status");
@@ -294,10 +413,11 @@ function saveDecision(id, value) {
   try {
     if (value) localStorage.setItem(storagePrefix + id, value);
     else localStorage.removeItem(storagePrefix + id);
-    setStorageMessage("saved");
+    if (!reviewSync?.enabled) setStorageMessage("saved");
   } catch {
-    setStorageMessage("failed");
+    if (!reviewSync?.enabled) setStorageMessage("failed");
   }
+  reviewSync?.save?.(id,value);
 }
 
 function refreshCounts() {
@@ -392,13 +512,13 @@ function bodyCell(note) {
   const characters = Array.from(note.body);
   const short = characters.slice(0, 116).join("").split(/\r?\n/, 5).slice(0, 4).join("\n").trimEnd();
   const expandable = short !== note.body.trimEnd();
-  const preview = node("div", "note-body", expandable ? short + "…" : note.body);
+  const preview = node("div", "note-body", note.body);
   preview.id = "body-" + note.id;
   cell.append(preview);
   if (expandable) {
-    const expand = node("button", "text-button expand-button", "展开全文");
+    const expand = node("button", "text-button expand-button", "收起正文");
     expand.type = "button";
-    expand.setAttribute("aria-expanded", "false");
+    expand.setAttribute("aria-expanded", "true");
     expand.setAttribute("aria-controls", preview.id);
     expand.addEventListener("click", () => {
       const showing = expand.getAttribute("aria-expanded") === "true";
@@ -526,6 +646,11 @@ window.addEventListener("storage", event => {
 
 refreshCounts();
 render();
+reviewSync=createReviewSync({
+  endpoint:"",
+  approvedOrigin:"https://nora595.github.io",
+  tone:toneName,storagePrefix,decisions,status:document.getElementById("save-status"),
+});
 </script>
 </body>
 </html>
