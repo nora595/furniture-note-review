@@ -79,6 +79,7 @@ tbody tr:nth-child(even) { background: #f9faf8; }
 .choice.reject input { accent-color: var(--red); }
 .choice.reject:has(input:checked) { border-color: #cc9b9b; color: var(--red); background: var(--red-bg); }
 .clear-choice { flex-basis: 100%; font-size: .77rem; color: var(--muted); }
+.default-review-note { display: block; margin-top: 5px; font-size: .76rem; color: var(--muted); }
 [hidden] { display: none !important; }
 .pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--line); font-size: .87rem; color: var(--muted); }
 .paging-buttons { flex-wrap: nowrap; }
@@ -348,6 +349,10 @@ function createReviewSync({endpoint, tone, storagePrefix, decisions, status, app
   };
 }
 
+function isDefaultRejection(note) {
+  return note.tone === "第一人称口吻" && Array.from(note.body.replace(/\s/gu, "")).length > 400;
+}
+
 </script>
 <script>
 "use strict";
@@ -356,6 +361,7 @@ const notes = JSON.parse(document.getElementById("note-data").textContent);
 const pageSize = 20;
 const storagePrefix = "furniture-note-review-v1:first-person:";
 const decisions = new Map();
+const defaultRejections = new Set(notes.filter(isDefaultRejection).map(note => note.id));
 const storageEvents = new Set(notes.map(note => storagePrefix + note.id));
 const body = document.getElementById("notes-body");
 const search = document.getElementById("search");
@@ -420,10 +426,15 @@ function saveDecision(id, value) {
   reviewSync?.save?.(id,value);
 }
 
+function effectiveDecision(note) {
+  return decisions.get(note.id) ?? (defaultRejections.has(note.id) ? "reject" : undefined);
+}
+
 function refreshCounts() {
   let adopted = 0;
   let rejected = 0;
-  for (const decision of decisions.values()) {
+  for (const note of notes) {
+    const decision = effectiveDecision(note);
     if (decision === "adopt") adopted++;
     if (decision === "reject") rejected++;
   }
@@ -539,6 +550,8 @@ function decisionsCell(note) {
   clear.type = "button";
   clear.setAttribute("aria-label", "清除《" + note.title + "》的选择");
   clear.hidden = !decisions.has(note.id);
+  const defaultNote = node("small", "default-review-note", "默认不采纳（正文超过 400 字）");
+  defaultNote.hidden = !defaultRejections.has(note.id) || decisions.has(note.id);
   const inputs = [];
 
   function setDecision(value) {
@@ -550,8 +563,9 @@ function decisionsCell(note) {
       document.querySelector('[data-status="' + activeStatus + '"]').focus({ preventScroll: true });
       return;
     }
-    inputs.forEach(input => { input.checked = input.value === value; });
+    inputs.forEach(input => { input.checked = input.value === effectiveDecision(note); });
     clear.hidden = !value;
+    defaultNote.hidden = !defaultRejections.has(note.id) || decisions.has(note.id);
     if (!value) inputs[0].focus({ preventScroll: true });
   }
 
@@ -561,7 +575,10 @@ function decisionsCell(note) {
     input.type = "radio";
     input.name = "review-" + note.id;
     input.value = value;
-    input.checked = decisions.get(note.id) === value;
+    input.checked = effectiveDecision(note) === value;
+    input.addEventListener("click", () => {
+      if (value === "reject" && !defaultNote.hidden) setDecision(value);
+    });
     input.addEventListener("change", () => {
       if (input.checked) setDecision(value);
     });
@@ -571,7 +588,7 @@ function decisionsCell(note) {
   }
   clear.addEventListener("click", () => setDecision(undefined));
   group.append(clear);
-  cell.append(group);
+  cell.append(group, defaultNote);
   return cell;
 }
 
@@ -597,7 +614,7 @@ function render() {
   const words = search.value.toLocaleLowerCase("zh-CN").trim().split(/\s+/).filter(Boolean);
   const chosenCategory = category.value;
   const filtered = notes.filter(note =>
-    (activeStatus === "all" || activeStatus === (decisions.get(note.id) || "pending")) &&
+    (activeStatus === "all" || activeStatus === (effectiveDecision(note) || "pending")) &&
     (!chosenCategory || note.categories.includes(chosenCategory)) &&
     words.every(word => note.searchText.includes(word))
   );
